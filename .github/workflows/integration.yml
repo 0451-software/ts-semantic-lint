@@ -1,5 +1,5 @@
 # Weekly + on-demand live integration test workflow.
-# Calls the vendored copy of 0451-software/reusable-workflows/.github/workflows/node-quality-gates.yml@v1
+# Calls the vendored copy of 0451-software/reusable-workflows/.github/workflows/node-quality-gates.yml@v2.0.14
 # (see `_reusable-node-quality-gates.yml` for the upstream SHA at vendoring time and resync notes).
 # The upstream reusable is private; this caller is public, so we cannot reach the upstream
 # directly (GitHub returns "workflow was not found" and schedules 0 jobs). The vendored copy
@@ -23,6 +23,10 @@ concurrency:
 
 permissions:
   contents: read
+  # The re-vendored v2.0.14 reusable declares packages: read at workflow level;
+  # a caller with an explicit permissions block must include it or the
+  # workflow_call fails at startup.
+  packages: read
 
 jobs:
   quality:

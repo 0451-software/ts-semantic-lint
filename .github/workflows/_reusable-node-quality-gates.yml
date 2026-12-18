@@ -1,5 +1,5 @@
-# VENDORED COPY of 0451-software/reusable-workflows/.github/workflows/node-quality-gates.yml@v1
-# Source SHA at vendoring time: 3ae595435ed80af1bc44bf654189fc66d4e50b28
+# VENDORED COPY of 0451-software/reusable-workflows/.github/workflows/node-quality-gates.yml@v2.0.14
+# Source SHA at vendoring time: da51039c26d84ed672495165f264633457bcccbd
 #
 # This file is a vendored snapshot of the upstream reusable workflow. It was copied into
 # the caller repo because 0451-software/reusable-workflows is PRIVATE, and this caller
@@ -259,6 +259,32 @@ on:
         type: string
         default: "coverage/**"
 
+      # ---- private registry ------------------------------------------------
+      # When a dependency resolves from a private registry (e.g.
+      # `@0451-software/*` packages on GitHub Packages, `https://npm.pkg.github.com`),
+      # the install step needs an auth token. Empty (the default) means no
+      # registry is configured and the install steps get no token env —
+      # byte-identical to the pre-registry behaviour, so every existing
+      # caller stays green. When set, `actions/setup-node` writes the
+      # registry `.npmrc` and every *Install dependencies* step receives
+      # `NODE_AUTH_TOKEN` (from the workflow's own `secrets.GITHUB_TOKEN`
+      # plus the workflow-level `packages: read` permission declared at
+      # the top of this file) so a private dependency resolves. The
+      # package must also be reachable from this repo — the package's
+      # *Manage Actions access* tab must list the consuming repo (UI-only
+      # — no REST API for this).
+      registry_url:
+        description: >-
+          npm registry URL for the caller's private package scope, e.g.
+          "https://npm.pkg.github.com" for GitHub Packages. Empty (the
+          default) means no registry is configured and the install steps
+          get no token env. When set, setup-node writes the registry
+          .npmrc and the install steps receive NODE_AUTH_TOKEN (from
+          the workflow's GITHUB_TOKEN + packages: read) so a private
+          dependency resolves.
+        type: string
+        default: ""
+
     outputs:
       # Job results are exposed so a caller can gate its own jobs on a specific
       # gate's outcome, and so the selftest can prove that an enabled expensive
@@ -302,6 +328,20 @@ on:
 
 permissions:
   contents: read
+  packages: read
+  # `packages: read` lets the runner's GITHUB_TOKEN resolve private
+  # @<scope>/* packages on npm.pkg.github.com. It is required whenever a
+  # caller passes `registry_url: https://npm.pkg.github.com` (or any
+  # other private npm registry hosting GitHub Packages); without it the
+  # install step gets an empty token and pnpm dies with HTTP 401 on the
+  # metadata fetch. Adding the scope at the workflow level is safe:
+  # every job inherits it because none of them declare a job-level
+  # `permissions:` block (which would otherwise be a complete
+  # replacement, not additive — see the "job-level permissions is a
+  # complete replacement" pitfall in the README). When `registry_url`
+  # is empty (the default) the scope is unused — the install step reads
+  # no token and `actions/setup-node` writes no registry .npmrc — so
+  # non-private callers pay no observable cost.
 
 jobs:
   # ===========================================================================
@@ -337,11 +377,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -350,6 +419,59 @@ jobs:
             pnpm install --no-frozen-lockfile
           fi
 
+      # -----------------------------------------------------------------------
+      # WHY THE REGISTRY IS PASSED TO setup-node AND NODE_AUTH_TOKEN TO THE
+      # INSTALL STEP (single explanatory block, placed once at the first
+      # install step; the same wiring is replicated by search-and-replace
+      # across every other gate's *Install dependencies* step and stays in
+      # lockstep with this block)
+      # -----------------------------------------------------------------------
+      # A caller whose dependencies include a package from a PRIVATE registry
+      # (e.g. `@0451-software/components-svelte` or `@0451-software/design-tokens`
+      # on GitHub Packages) cannot install without an auth token. Two halves
+      # are needed, and neither is sufficient alone:
+      #
+      #   1. setup-node's `registry-url` (passed at the *Set up Node.js* step
+      #      above) writes the registry `.npmrc` that points the scope at
+      #      the registry and reads the token from the NODE_AUTH_TOKEN
+      #      environment variable.
+      #   2. NODE_AUTH_TOKEN on the steps that actually fetch — install,
+      #      which resolves the private dependency.
+      #
+      # The token source is `secrets.GITHUB_TOKEN` (the workflow's own
+      # auto-injected token) plus the workflow-level `packages: read`
+      # permission (declared at the top of this file). This is the same
+      # pattern `0451-software-website/.github/workflows/ci.yml` uses —
+      # GITHUB_TOKEN with `packages: read` resolves a private
+      # `@0451-software/*` package from npm.pkg.github.com cleanly. Earlier
+      # reusable-workflows#58 hypothesised that GITHUB_TOKEN would 403 on
+      # cross-repo package reads (measured on website run 38344513422,
+      # before the website CI declared `packages: read`); with the scope
+      # in place the install goes green. `0451-software-website` run
+      # 38511770497 is the green baseline this comment cites.
+      #
+      # The package also has to be reachable from this repo: the package's
+      # *Manage Actions access* tab on GitHub must list the consuming repo
+      # (UI-only — no REST API for this). Without that grant the install
+      # fails with `ERR_PNPM_FETCH_403 ... permission_denied: read_package`
+      # rather than 401, even with a valid token. The 401-vs-403 pair
+      # disambiguates a missing token (this side) from a missing access
+      # grant (the package side) — see the "Manage Actions access" pitfall
+      # in the README.
+      #
+      # `inputs.registry_url` defaults to "" and the token expression
+      # collapses to "" in that case. Both halves are inert at the default:
+      # `actions/setup-node` wraps its `.npmrc` write in `if (registryUrl)`,
+      # so an empty registry-url writes nothing, and with no registry
+      # `.npmrc` no step ever reads NODE_AUTH_TOKEN. Callers that do not
+      # pass `registry_url` therefore behave exactly as they did before
+      # this input existed. The `packages: read` permission is unused in
+      # that case but cheap to carry.
+      #
+      # Secrets cannot be tested in a step `if:` — they silently evaluate
+      # to empty strings. The condition is therefore expressed as an input
+      # check in the `env:` value, not as an `if:` on the step.
+      # -----------------------------------------------------------------------
       - name: Lint
         working-directory: ${{ inputs.working_directory }}
         env:
@@ -418,11 +540,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -497,11 +648,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -510,9 +690,11 @@ jobs:
             pnpm install --no-frozen-lockfile
           fi
 
-      # The verdict comes from the level-filtered command. `pnpm audit --json`
-      # is run first only to count advisories per severity for the summary, so
-      # its exit code is deliberately discarded.
+      # One registry pass instead of two. `pnpm audit --json` already carries
+      # the per-severity advisory counts, so the gate derives its verdict from
+      # that report (previously it ran `pnpm audit --json` for the summary AND
+      # `pnpm audit --audit-level` for the verdict — on large workspaces each
+      # pass takes minutes, doubling the gate's wall time).
       #
       # The audit covers the whole locked tree, transitive dependencies
       # included — which is exactly why the freshness gate below does not have
@@ -522,45 +704,76 @@ jobs:
         env:
           GATE_LABEL: Security audit
           AUDIT_LEVEL: ${{ inputs.audit_level }}
+          # pnpm 9's audit walks the whole lockfile in memory; on large
+          # monorepo lockfiles it aborts with "JavaScript heap out of memory"
+          # at the Node default heap (cpe-app root: exit 134 after ~290 s,
+          # run 50215568258). Give it 4 GiB on the 7 GiB runner.
+          NODE_OPTIONS: "--max-old-space-size=4096"
         run: |
           set -euo pipefail
           audit_json="$RUNNER_TEMP/pnpm-audit.json"
-          counts_file="$RUNNER_TEMP/audit-counts.txt"
-          pnpm audit --json > "$audit_json" 2>/dev/null || true
-
-          echo "::group::${GATE_LABEL} — pnpm audit --audit-level ${AUDIT_LEVEL}"
+          audit_err="$RUNNER_TEMP/pnpm-audit.err"
+          echo "::group::${GATE_LABEL} — pnpm audit (threshold ${AUDIT_LEVEL})"
           rc=0
-          pnpm audit --audit-level "$AUDIT_LEVEL" || rc=$?
+          pnpm audit --json > "$audit_json" 2> "$audit_err" || rc=$?
           echo "::endgroup::"
 
-          AUDIT_JSON="$audit_json" python3 - > "$counts_file" <<'PY'
+          # A non-zero exit with no JSON report is a tool/registry failure, not
+          # an advisory verdict; surface stderr instead of a parse error.
+          if [ "$rc" -ne 0 ] && ! grep -q '"vulnerabilities"' "$audit_json" 2>/dev/null; then
+            cat "$audit_err" >&2 || true
+            echo "::error::pnpm audit failed before producing a report (exit ${rc})."
+            exit "$rc"
+          fi
+
+          report="$RUNNER_TEMP/audit-report.txt"
+          summary_rc=0
+          AUDIT_JSON="$audit_json" AUDIT_LEVEL="$AUDIT_LEVEL" python3 - > "$report" <<'PY' || summary_rc=$?
           import json, os, sys
           from pathlib import Path
 
-          path = Path(os.environ["AUDIT_JSON"])
+          level_rank = {"info": 0, "low": 1, "moderate": 2, "high": 3, "critical": 4}
+          threshold = os.environ["AUDIT_LEVEL"].strip().lower()
+          if threshold not in level_rank:
+              print(f"::error::invalid audit_level '{threshold}'", file=sys.stderr)
+              sys.exit(2)
+
           try:
-              data = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
+              raw = Path(os.environ["AUDIT_JSON"]).read_text(encoding="utf-8").strip() or "{}"
+              data = json.loads(raw)
               vulnerabilities = data["metadata"]["vulnerabilities"]
-          except Exception as error:  # noqa: BLE001 - a warning, never a verdict
-              print(f"PARSE WARNING: could not read severity counts from `pnpm audit --json`: {error}")
-              sys.exit(0)
+          except Exception as error:  # noqa: BLE001
+              print(f"PARSE ERROR: could not read `pnpm audit --json`: {error}")
+              sys.exit(1)
 
           order = ["critical", "high", "moderate", "low", "info"]
           summary = ", ".join(f"{name}: {vulnerabilities.get(name, 0)}" for name in order)
           print(f"advisories by severity — {summary}")
+          failing = [
+              name for name in order
+              if int(vulnerabilities.get(name, 0)) > 0
+              and level_rank[name] >= level_rank[threshold]
+          ]
+          if failing:
+              print(f"FAIL: advisories at or above audit_level={threshold}: {', '.join(failing)}")
+              sys.exit(1)
+          print(f"PASS: no advisories at or above audit_level={threshold}")
+          sys.exit(0)
           PY
-          cat "$counts_file"
+          cat "$report"
+          summary_rc=${summary_rc:-0}
+          verdict_rc=$summary_rc
 
-          if [ "$rc" -eq 0 ]; then status="PASSED"; else status="FAILED"; fi
+          if [ "$verdict_rc" -eq 0 ]; then status="PASSED"; else status="FAILED"; fi
           {
             echo "### ${GATE_LABEL} — ${status}"
             echo
             echo '```'
-            echo "\$ pnpm audit --audit-level ${AUDIT_LEVEL}    # exit ${rc}"
-            cat "$counts_file"
+            echo "\$ pnpm audit    # exit ${verdict_rc}"
+            cat "$report"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          exit "$verdict_rc"
 
   freshness:
     name: Dependency freshness
@@ -588,13 +801,42 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       # Install exactly the locked versions, which also proves the lockfile
       # resolves against the registry and the requested Node.js.
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -784,11 +1026,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -801,8 +1072,35 @@ jobs:
       # exist, a bundler config that only fails on a clean tree, a gitignored
       # file the source imports.
       #
-      # The artifact is not uploaded: this job is a gate, not a hand-off. A
-      # deploy workflow that needs the output should build it itself.
+      # The compiled output (`working_directory/dist/` by convention) IS
+      # uploaded as an artifact, but ONLY when at least one downstream
+      # gate that needs it is also enabled. The `unit-tests`, `typecheck`
+      # and `integration-tests` jobs downstream may resolve cross-package
+      # types or exec a compiled CLI from `dist/` (canonical case:
+      # `vitest cli.test.ts` that runs `node $WD/dist/cli.js`). The
+      # `needs: [build]` chain ensures build runs first AND succeeds,
+      # but GH Actions does NOT share files across jobs — a
+      # needs-dependency is timing + status, not a filesystem. The
+      # artifact handoff is what actually puts `dist/` in front of the
+      # downstream runner. The conditional is wasted minutes for callers
+      # that don't need the artifact, so we only pay for it when any of
+      # `unit_tests_enabled` / `typecheck_enabled` /
+      # `integration_tests_enabled` says we will.
+      #
+      # Note the OR-of-three: the upload is keyed on the union of the
+      # three consumers rather than on any one of them. A caller that
+      # disables unit-tests but keeps typecheck or integration-tests
+      # still needs `dist/` on the downstream runner. Example
+      # (linkdown, PR #238): `unit_tests_enabled: false` with
+      # `typecheck_enabled: true` and a `build` script — the build
+      # produces `dist/`, the typecheck needs cross-package
+      # `dist/index.d.ts`, and the previous (single-keyed) upload gate
+      # left the typecheck runner with no `dist/` to download. PATCH
+      # bump under governance §3.2.
+      #
+      # A deploy workflow that needs the output should still build it
+      # itself — this artifact is a plumbing concern for the gates, not
+      # a deploy handoff.
       - name: Build
         working-directory: ${{ inputs.working_directory }}
         env:
@@ -842,6 +1140,32 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
+
+      # Artifact names are unique per working_directory (slashes replaced
+      # with '-') because upload-artifact@v4 allows several artifacts with
+      # the same name inside one workflow run, and download-artifact then
+      # returns an arbitrary one. A selftest or a caller that invokes this
+      # reusable from several jobs in one run otherwise downloads another
+      # job's `dist/` and fails with a false `dist/cli.mjs missing`.
+      - name: Compute build artifact name
+        id: artifact_name
+        env:
+          WD: ${{ inputs.working_directory }}
+        run: echo "name=build-output-${WD//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build output for downstream gates
+        if: success() && (inputs.unit_tests_enabled || inputs.typecheck_enabled || inputs.integration_tests_enabled)
+        uses: actions/upload-artifact@v4
+        with:
+          # `working_directory`-relative. Restored by the typecheck,
+          # unit-tests and integration-tests jobs at the same path, so
+          # vitest-style CLI-spawn tests and cross-package tsc resolutions
+          # find dist/ unchanged. Retention is 1 day because the only
+          # consumer is the next gate in this same run.
+          name: ${{ steps.artifact_name.outputs.name }}
+          path: ${{ inputs.working_directory }}/dist
+          if-no-files-found: warn
+          retention-days: 1
 
   # ===========================================================================
   # Tier 1: depends on `build`, run in parallel with each other. Both gates
@@ -883,11 +1207,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -895,6 +1248,33 @@ jobs:
           else
             pnpm install --no-frozen-lockfile
           fi
+
+      # Restore `dist/` produced by the build job (this tier-0 dependency
+      # ordered itself before us in v1.1.0, so the upload has run by the
+      # time we get here). The handoff matters when tsc of one workspace
+      # package resolves cross-package types from another package's emitted
+      # `dist/index.d.ts` — see the `# Tier 1` header above. Without this
+      # download, the typecheck runner has no `dist/` regardless of how
+      # build went (the `needs:` graph is timing + status only, not a
+      # filesystem share).
+      - name: Compute build artifact name
+        id: artifact_name
+        env:
+          WD: ${{ inputs.working_directory }}
+        run: echo "name=build-output-${WD//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build output
+        if: inputs.build_enabled
+        # The build job uploads only when `<working_directory>/dist` exists.
+        # A monorepo root (e.g. jev-flow) builds into packages/*/dist and has
+        # no root dist, so upload warns and returns success with no artifact.
+        # Downloading a missing artifact fails the gate before the gate script
+        # runs; let the gate script surface any real missing-dist problem.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.artifact_name.outputs.name }}
+          path: ${{ inputs.working_directory }}/dist
 
       # Strictness is the project's decision, not the workflow's: tsc reads
       # tsconfig.json, so a project that wants `strict: true` sets it there.
@@ -970,11 +1350,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -982,6 +1391,36 @@ jobs:
           else
             pnpm install --no-frozen-lockfile
           fi
+
+      # Restore `dist/` from the build job so tests that spawn a compiled
+      # CLI (the canonical case is `vitest cli.test.ts` that runs
+      # `node $WD/dist/cli.js`) find it. `needs: [build]` orders the JOBS
+      # — GH Actions does not share files between runners, so without this
+      # download the unit-tests runner has no `dist/` regardless of how
+      # the build went. Gated on `inputs.build_enabled` because with
+      # `build_enabled: false` nothing was uploaded, and
+      # `download-artifact@v4` errors on a missing artifact.
+      # `inputs.unit_tests_enabled: false` skips the gate entirely via the
+      # job-level `if:`, so this step only fires when someone actually
+      # wants unit-tests to run.
+      - name: Compute build artifact name
+        id: artifact_name
+        env:
+          WD: ${{ inputs.working_directory }}
+        run: echo "name=build-output-${WD//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build output
+        if: inputs.build_enabled
+        # The build job uploads only when `<working_directory>/dist` exists.
+        # A monorepo root (e.g. jev-flow) builds into packages/*/dist and has
+        # no root dist, so upload warns and returns success with no artifact.
+        # Downloading a missing artifact fails the gate before the gate script
+        # runs; let the gate script surface any real missing-dist problem.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.artifact_name.outputs.name }}
+          path: ${{ inputs.working_directory }}/dist
 
       # A test runner that reports "no tests found" is not treated as a pass
       # here: the script exists and it exited 0, so the project says its suite
@@ -1098,11 +1537,40 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
+          # `registry-url` writes a scope-mapped .npmrc that points the
+          # @<scope> packages at the caller's private registry and reads
+          # the auth token from the NODE_AUTH_TOKEN environment variable.
+          # Empty value is inert — `actions/setup-node` guards its write
+          # on `if (registryUrl)`, so non-private callers behave exactly
+          # as before. See "WHY THE REGISTRY IS PASSED TO setup-node" in
+          # the comment block before *Install dependencies* below.
+          registry-url: ${{ inputs.registry_url }}
+          # Cache key includes both the workspace-level lockfile (the typical
+          # single-package caller) AND the repository-root lockfile (the typical
+          # pnpm-workspace caller whose lockfile lives at the repo root). For
+          # callers with per-workspace lockfiles, both paths match and the hash
+          # combines them; for root-only monorepo callers, the workspace path
+          # is missing and the root path provides the cache key. setup-node@v5
+          # hashes each matched file and only fails the cache step when NONE
+          # of the listed paths resolve, so listing both keeps every caller
+          # functional.
           cache: pnpm
-          cache-dependency-path: ${{ inputs.working_directory }}/pnpm-lock.yaml
+          cache-dependency-path: |
+            ${{ inputs.working_directory }}/pnpm-lock.yaml
+            pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: ${{ inputs.working_directory }}
+        env:
+          # The token reaches the runner only when `registry_url` is set.
+          # When `registry_url` is empty the expression collapses to "",
+          # no step ever reads it, and `actions/setup-node` wrote no
+          # registry .npmrc — so non-private callers behave exactly as
+          # before. The `inputs.registry_url != '' && ...` guard avoids
+          # the `secrets.X` empty-string pitfall: secrets cannot be
+          # tested in step `if:` (silently evaluate to ""), so the
+          # condition lives in the env value, not on the step.
+          NODE_AUTH_TOKEN: ${{ inputs.registry_url != '' && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.frozen_lockfile }}" = "true" ]; then
@@ -1110,6 +1578,30 @@ jobs:
           else
             pnpm install --no-frozen-lockfile
           fi
+
+      # Restore `dist/` from the build job, same handoff as
+      # `typecheck`/`unit-tests`. Integration scripts are the most likely
+      # to need a compiled CLI (see ts-semantic-lint PR #16: its
+      # `test:integration` runs `vitest tests/integration` which spawns
+      # `dist/cli.js`).
+      - name: Compute build artifact name
+        id: artifact_name
+        env:
+          WD: ${{ inputs.working_directory }}
+        run: echo "name=build-output-${WD//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build output
+        if: inputs.build_enabled
+        # The build job uploads only when `<working_directory>/dist` exists.
+        # A monorepo root (e.g. jev-flow) builds into packages/*/dist and has
+        # no root dist, so upload warns and returns success with no artifact.
+        # Downloading a missing artifact fails the gate before the gate script
+        # runs; let the gate script surface any real missing-dist problem.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.artifact_name.outputs.name }}
+          path: ${{ inputs.working_directory }}/dist
 
       - name: Integration tests
         working-directory: ${{ inputs.working_directory }}
